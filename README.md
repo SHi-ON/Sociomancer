@@ -40,13 +40,23 @@ python openai/delete_chatgpt_library_files.py --list --codex-auth
 
 `openai/generate_image.py` generates an image through the official Images API
 (`POST /v1/images/generations` with a model and prompt). GPT image models
-return base64 image bytes, which the script decodes and writes to a file.
-It uses only the standard library.
+return base64 image bytes, which the script decodes and saves with ffmpeg.
+Python needs only the standard library; saving with `--out` needs `ffmpeg`
+on your PATH.
 
 ```sh
 export OPENAI_API_KEY="sk-..."
 python openai/generate_image.py "a red lighthouse at dusk" --out lighthouse.png
+python openai/generate_image.py "a red lighthouse at dusk" --out lighthouse.avif --format avif
 ```
+
+`--format {png,avif}` sets the file type written to `--out` (default `png`).
+`png` re-encodes the image at maximum PNG compression; every pixel is unchanged.
+`avif` writes one AV1 still frame with ffmpeg's `libaom-av1` encoder. Its
+settings are the `AVIF_*` constants at the top of the script. They are 10-bit
+4:4:4, which is outside the baseline AVIF profile, so some viewers may not
+show the file. The `--out` name must end in `.png` or `.avif` to match
+`--format`. Without `--out` nothing is saved.
 
 `openai/transcribe_chatgpt_audio.py` transcribes an audio file through the
 same batch endpoint the ChatGPT web client uses

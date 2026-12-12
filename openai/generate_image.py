@@ -38,6 +38,15 @@ Examples:
   python generate_image.py "a red lighthouse at dusk" --out light.png --codex-auth
   python generate_image.py "a tabby cat astronaut" --size 1024x1536 --codex-auth
   python generate_image.py "a calm lake" --quality high --out lake.png --codex-auth
+  python generate_image.py "a calm lake" --quality high --out lake.avif --format avif --codex-auth
+
+Saving: --out is written by ffmpeg, the only image converter used here. The
+image bytes go to a temporary folder outside the repo, ffmpeg converts that
+file, and the result is moved into --out only if ffmpeg succeeds.
+--format png (the default) re-encodes the PNG at maximum compression with
+every pixel unchanged. --format avif writes one AV1 still frame with
+libaom-av1 at the AVIF_* settings below. --out must end in the extension that
+matches --format, and ffmpeg must be on PATH. Without --out nothing is saved.
 
 Fallback without Codex credentials: set OPENAI_API_KEY and drop
 --codex-auth to use the official Images endpoint
@@ -52,8 +61,12 @@ import base64
 import binascii
 import json
 import os
+import re
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -76,6 +89,40 @@ IMAGE_TIMEOUT = 600
 API_BASE = "https://api.openai.com/v1"
 GENERATIONS_PATH = "/images/generations"
 DEFAULT_PLATFORM_MODEL = "gpt-image-1.5"
+
+FORMATS = ("png", "avif")
+DEFAULT_FORMAT = "png"
+FFMPEG_TIMEOUT = 600
+
+# PNG, written by ffmpeg's png encoder. -compression_level 9 is zlib's maximum
+# (the zlib header reads FLEVEL=3; the default reads FLEVEL=2). -pred mixed lets
+# each row pick the best of the five PNG filters, which gave the smallest file
+# on the test fixture. Neither setting changes a pixel.
+PNG_COMPRESSION_LEVEL = 9
+PNG_PREDICTOR = "mixed"
+
+# AVIF, written by ffmpeg's libaom-av1 encoder as one still frame. libaom is the
+# encoder because it takes 4:4:4 and 10-bit input in this ffmpeg build; libsvtav1
+# here lists only yuv420p and yuv420p10le.
+AVIF_ENCODER = "libaom-av1"
+# Chosen by a sweep over CRF 0 to 24, 8-bit and 10-bit, and 4:2:0 and 4:4:4, on a
+# synthetic teal-gradient fixture with light grain. This is the highest-quality
+# setting that clears PSNR >= 45 dB and SSIM >= 0.99 against the source (PSNR
+# 80.3 dB, SSIM 1.000 there). CRF is libaom's quality dial (0 = best, 63 =
+# smallest). 4:2:0 never cleared SSIM 0.99 on that fixture: its grain is
+# independent per colour channel, and 4:2:0 keeps only a quarter of the chroma
+# samples. 10-bit avoids the 8-bit rounding ceiling, about 47 dB even lossless.
+AVIF_CRF = 0
+AVIF_PIX_FMT = "yuv444p10le"
+# Encoder effort, 0 slowest and most thorough to 8 fastest. 4 balances time and
+# compression for a single image.
+AVIF_CPU_USED = 4
+# Full-range BT.709 YCbCr, tagged with BT.709 primaries and the sRGB transfer.
+# The source PNG is sRGB, so the YUV the encoder sees and the tags in the file
+# describe the same colours. Full range keeps all 256 levels of the dark gradient.
+AVIF_MATRIX = "bt709"
+AVIF_RANGE = "pc"
+AVIF_SWS_FLAGS = "accurate_rnd+full_chroma_int"
 
 
 class ImageError(Exception):
@@ -453,6 +500,185 @@ def generate_image_platform(
     )
 
 
+def check_output_path(out: str, fmt: str) -> None:
+    """Reject an --out whose extension does not match --format, or whose folder is missing."""
+    expected = f".{fmt}"
+    if os.path.splitext(out)[1] != expected:
+        raise ImageError(f"--out must end in {expected} for --format {fmt} (got {out}).")
+    if os.path.isdir(out):
+        raise ImageError(f"--out is an existing folder, not a file: {out}")
+    folder = os.path.dirname(os.path.abspath(out))
+    if not os.path.isdir(folder):
+        raise ImageError(f"The folder for --out does not exist: {folder}")
+
+
+def ffmpeg_binary() -> str:
+    found = shutil.which("ffmpeg")
+    if found is None:
+        raise ImageError(
+            "ffmpeg is not on PATH. Install ffmpeg to save --out files, or leave --out off."
+        )
+    return found
+
+
+def ffmpeg_has_encoder(ffmpeg: str, name: str) -> bool:
+    try:
+        listing = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    pattern = rf"^\s*V\S*\s+{re.escape(name)}\s"
+    return re.search(pattern, listing, re.MULTILINE) is not None
+
+
+def check_saving(out: Optional[str], fmt: str) -> None:
+    """Run the checks that must pass before any network call when --out is set."""
+    if out is None:
+        return
+    check_output_path(out, fmt)
+    ffmpeg = ffmpeg_binary()
+    if fmt == "avif" and not ffmpeg_has_encoder(ffmpeg, AVIF_ENCODER):
+        raise ImageError(
+            f"ffmpeg has no {AVIF_ENCODER} encoder, so --format avif is unavailable."
+        )
+
+
+def _source_suffix(image_bytes: bytes) -> str:
+    if image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if image_bytes[:2] == b"\xff\xd8":
+        return ".jpg"
+    return ".img"
+
+
+def png_ffmpeg_args(ffmpeg: str, source: str, target: str) -> List[str]:
+    """One frame, source pixel format kept, maximum PNG compression."""
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        source,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "png",
+        "-compression_level",
+        str(PNG_COMPRESSION_LEVEL),
+        "-pred",
+        PNG_PREDICTOR,
+        target,
+    ]
+
+
+def avif_ffmpeg_args(
+    ffmpeg: str,
+    source: str,
+    target: str,
+    crf: int = AVIF_CRF,
+    pix_fmt: str = AVIF_PIX_FMT,
+) -> List[str]:
+    """One AV1 still frame in an AVIF file, full-range BT.709 with sRGB tags."""
+    video_filter = (
+        f"scale=out_color_matrix={AVIF_MATRIX}:out_range={AVIF_RANGE}"
+        f":flags={AVIF_SWS_FLAGS},"
+        f"setparams=colorspace={AVIF_MATRIX}:color_primaries=bt709"
+        f":color_trc=iec61966-2-1:range={AVIF_RANGE}"
+    )
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        source,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-vf",
+        video_filter,
+        "-pix_fmt",
+        pix_fmt,
+        "-c:v",
+        AVIF_ENCODER,
+        "-still-picture",
+        "1",
+        "-b:v",
+        "0",
+        "-crf",
+        str(crf),
+        "-cpu-used",
+        str(AVIF_CPU_USED),
+        target,
+    ]
+
+
+_FFMPEG_TAG = re.compile(r"^(\[[^\]]*\]\s*)+")
+_FFMPEG_ERROR_WORD = re.compile(r"error|invalid|could not|unable|unknown|no such", re.IGNORECASE)
+
+
+def _ffmpeg_reason(stderr: str, returncode: int) -> str:
+    """Pick the first error line from ffmpeg's log, without its [tag] prefixes."""
+    lines = [_FFMPEG_TAG.sub("", line.strip()) for line in stderr.splitlines() if line.strip()]
+    for line in lines:
+        if _FFMPEG_ERROR_WORD.search(line):
+            return line
+    return lines[0] if lines else f"exit status {returncode}"
+
+
+def _run_ffmpeg(args: List[str]) -> None:
+    try:
+        result = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=FFMPEG_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ImageError("ffmpeg timed out while converting the image.") from error
+    if result.returncode != 0:
+        reason = _ffmpeg_reason(result.stderr, result.returncode)
+        raise ImageError(f"ffmpeg could not convert the image: {reason}")
+
+
+def save_image(image_bytes: bytes, out: str, fmt: str) -> None:
+    """Write image_bytes to out as fmt, converting them with ffmpeg.
+
+    The bytes go to a new temporary folder outside the repo. ffmpeg writes the
+    converted file there, and only a successful result is moved to out, so a
+    failed run never leaves a partial file or overwrites an existing one.
+    """
+    check_saving(out, fmt)
+    ffmpeg = ffmpeg_binary()
+    workdir = tempfile.mkdtemp(prefix="generate_image-")
+    try:
+        source = os.path.join(workdir, "source" + _source_suffix(image_bytes))
+        with open(source, "wb") as handle:
+            handle.write(image_bytes)
+        staged = os.path.join(workdir, f"converted.{fmt}")
+        if fmt == "png":
+            _run_ffmpeg(png_ffmpeg_args(ffmpeg, source, staged))
+        else:
+            _run_ffmpeg(avif_ffmpeg_args(ffmpeg, source, staged))
+        shutil.move(staged, out)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def resolve_codex_credentials(
     args: argparse.Namespace,
 ) -> Tuple[str, Optional[str]]:
@@ -494,7 +720,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         default=None,
         metavar="PATH",
-        help="Write the image bytes to this file.",
+        help="Save the image to this file, converted to --format with ffmpeg. "
+        "The name must end in the --format extension.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=FORMATS,
+        default=DEFAULT_FORMAT,
+        help="File type for --out: png (default, re-encoded at maximum compression "
+        "with every pixel unchanged) or avif (one AV1 still frame). "
+        "Needs ffmpeg on PATH.",
     )
     parser.add_argument(
         "--codex-auth",
@@ -526,6 +761,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+
+    try:
+        check_saving(args.out, args.format)
+    except ImageError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
 
     use_platform = args.platform_key or (
         not args.codex_auth and not args.access_token and discover_access_token() is None
@@ -565,6 +806,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     indent=2,
                 )
             )
+        print(f"Format: {args.format}")
+        if args.out:
+            print(f"Output: {os.path.abspath(args.out)} (converted by ffmpeg)")
+        else:
+            print("Output: none (pass --out to save the image)")
         print("Dry run. Nothing was generated.")
         return 0
 
@@ -597,13 +843,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.out:
         try:
-            with open(args.out, "wb") as handle:
-                handle.write(image.image_bytes)
-        except OSError as error:
-            print(f"error: cannot write {args.out}: {error}", file=sys.stderr)
+            save_image(image.image_bytes, args.out, args.format)
+        except (ImageError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
             return 1
         print(
-            f"Saved {len(image.image_bytes)} bytes "
+            f"Saved {os.path.getsize(args.out)} bytes as {args.format} "
             f"({image.width}x{image.height}) to {args.out} ({image.model})."
         )
     else:
