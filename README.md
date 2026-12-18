@@ -38,17 +38,39 @@ session instead of cookies:
 python openai/delete_chatgpt_library_files.py --list --codex-auth
 ```
 
-`openai/generate_image.py` generates an image through the official Images API
-(`POST /v1/images/generations` with a model and prompt). GPT image models
-return base64 image bytes, which the script decodes and saves with ffmpeg.
-Python needs only the standard library; saving with `--out` needs `ffmpeg`
-on your PATH.
+`openai/generate_image.py` generates an image with no API key through the
+local Codex login session (`--codex-auth`), or through the official Images
+API (`POST /v1/images/generations`) when `OPENAI_API_KEY` is set and no
+Codex credentials are passed. GPT image models return base64 image bytes,
+which the script decodes and saves with ffmpeg. Python needs only the
+standard library; saving with `--out` needs `ffmpeg` on your PATH.
 
 ```sh
 export OPENAI_API_KEY="sk-..."
 python openai/generate_image.py "a red lighthouse at dusk" --out lighthouse.png
 python openai/generate_image.py "a red lighthouse at dusk" --out lighthouse.avif --format avif
+python openai/generate_image.py "a red lighthouse at dusk" --out lighthouse.png --codex-auth
 ```
+
+On the Codex path, `--input PATH` attaches a reference image and can be
+repeated. References go to the prompt as Responses `input_image` entries
+before the prompt text, so an edit run can keep the reference face and
+identity while changing pose, clothing or setting. PNG, JPEG and WebP
+files are accepted (the file is base64 encoded into the request).
+`--input` is Codex only; the Images API path rejects it.
+
+```sh
+python openai/generate_image.py "The same person as in the reference image, laughing in a bright office" --input rig.png --out thumb.png --size 1024x1536 --codex-auth
+```
+
+A 429 on the Codex path is retried up to 5 tries in total. The wait is the
+server `Retry-After`, capped at 300 seconds, with a short backoff when the
+server sends no header. The Images API path also waits out `Retry-After`
+on a 429. At most 3 live generations run at once across processes; extra
+runs print a waiting message and take a slot as one frees. Slot files sit
+next to `~/.cache/sociomancer/generate_image.lock` (slots `.0`, `.1` and
+`.2`). Set `IMAGEGEN_LOCK_PATH` to use a different lock path. `--dry-run`
+takes no slot and makes no network call.
 
 `--format {png,avif}` sets the file type written to `--out` (default `png`).
 `png` re-encodes the image at maximum PNG compression; every pixel is unchanged.

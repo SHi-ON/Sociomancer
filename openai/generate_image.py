@@ -14,7 +14,16 @@ on a machine where Codex CLI is already logged in:
     delete_chatgpt_library_files.py:118-128)
   - errors: 401/403 becomes AuthError, 429 becomes RateLimitError with the
     Retry-After delay (same mapping as
-    delete_chatgpt_library_files.py:131-186)
+    delete_chatgpt_library_files.py:131-186). The Codex call retries a 429
+    up to RATE_LIMIT_MAX_ATTEMPTS tries in total, waiting the server
+    Retry-After (capped at 300 s) between tries.
+  - reference images: each --input file is sent as a Responses
+    input_image data URL before the prompt text, so the result can keep
+    the reference face. Codex path only.
+  - concurrency: at most MAX_CONCURRENT_RUNS (3) live generations run at
+    once across processes. Extra runs wait for a slot. Slot files sit
+    next to the lock path (default in DEFAULT_LOCK_PATH, override with
+    the IMAGEGEN_LOCK_PATH environment variable).
 
 Backend image call, verified live 2026-11-24 (no browser, stdlib only):
 
@@ -39,6 +48,7 @@ Examples:
   python generate_image.py "a tabby cat astronaut" --size 1024x1536 --codex-auth
   python generate_image.py "a calm lake" --quality high --out lake.png --codex-auth
   python generate_image.py "a calm lake" --quality high --out lake.avif --format avif --codex-auth
+  python generate_image.py "The same person as in the reference image, laughing in a bright office" --input rig.png --out thumb.png --codex-auth
 
 Saving: --out is written by ffmpeg, the only image converter used here. The
 image bytes go to a temporary folder outside the repo, ffmpeg converts that
@@ -69,11 +79,17 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 BASE_URL = "https://chatgpt.com"
 CODEX_RESPONSES_PATH = "/backend-api/codex/responses"
@@ -85,6 +101,12 @@ SIZES = ("1024x1024", "1536x1024", "1024x1536", "auto")
 QUALITIES = ("low", "medium", "high", "auto")
 REQUEST_TIMEOUT = 120
 IMAGE_TIMEOUT = 600
+RATE_LIMIT_MAX_ATTEMPTS = 5
+RATE_LIMIT_MAX_WAIT_SECONDS = 300.0
+MAX_CONCURRENT_RUNS = 3
+CONCURRENCY_POLL_SECONDS = 1.0
+LOCK_PATH_ENV = "IMAGEGEN_LOCK_PATH"
+DEFAULT_LOCK_PATH = "~/.cache/sociomancer/generate_image.lock"
 
 API_BASE = "https://api.openai.com/v1"
 GENERATIONS_PATH = "/images/generations"
@@ -149,6 +171,103 @@ class GeneratedImage:
     height: int
 
 
+def default_lock_path() -> str:
+    """Return the lock file base path, honoring the IMAGEGEN_LOCK_PATH override."""
+    override = os.environ.get(LOCK_PATH_ENV)
+    return os.path.expanduser(override if override else DEFAULT_LOCK_PATH)
+
+
+class _RunSlot:
+    """One held concurrency slot. release() frees it and is safe to call twice."""
+
+    def __init__(self, fd: int, path: str, locked: bool) -> None:
+        self._fd = fd
+        self._path = path
+        self._locked = locked
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        try:
+            if self._locked and fcntl is not None:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self._fd)
+            if not self._locked:
+                try:
+                    os.unlink(self._path)
+                except OSError:
+                    pass
+
+
+def _slot_pid_alive(path: str) -> bool:
+    """True when the pid recorded in a fallback slot file still runs."""
+    try:
+        with open(path) as handle:
+            pid = int(handle.read().strip() or "0")
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _try_acquire_slot() -> Optional[_RunSlot]:
+    """Take one free slot without waiting, or return None when all are held."""
+    base = default_lock_path()
+    os.makedirs(os.path.dirname(os.path.abspath(base)), exist_ok=True)
+    for slot in range(MAX_CONCURRENT_RUNS):
+        path = f"{base}.{slot}"
+        if fcntl is not None:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                continue
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+            return _RunSlot(fd, path, locked=True)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            if _slot_pid_alive(path):
+                continue
+            try:
+                os.unlink(path)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except OSError:
+                continue
+        os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+        return _RunSlot(fd, path, locked=False)
+    return None
+
+
+@contextmanager
+def concurrency_slots() -> Iterator[None]:
+    """Hold one of MAX_CONCURRENT_RUNS generation slots, waiting until one frees."""
+    slot = _try_acquire_slot()
+    if slot is None:
+        print(
+            f"Waiting for a free image generation slot "
+            f"(at most {MAX_CONCURRENT_RUNS} runs at once)...",
+            file=sys.stderr,
+        )
+        while slot is None:
+            time.sleep(CONCURRENCY_POLL_SECONDS)
+            slot = _try_acquire_slot()
+    try:
+        yield
+    finally:
+        slot.release()
+
+
 def read_codex_session() -> Tuple[str, Optional[str]]:
     """Read access token and account ID from a local Codex login session."""
     candidate = os.path.expanduser("~/.codex/auth.json")
@@ -197,14 +316,16 @@ def _retry_after_seconds(error: HTTPError) -> float:
     if not value:
         return 0
     try:
-        return max(0.0, min(float(value), 300.0))
+        return max(0.0, min(float(value), RATE_LIMIT_MAX_WAIT_SECONDS))
     except ValueError:
         pass
     try:
         moment = parsedate_to_datetime(value)
     except (TypeError, ValueError):
         return 0
-    return max(0.0, min(moment.timestamp() - time.time(), 300.0))
+    return max(
+        0.0, min(moment.timestamp() - time.time(), RATE_LIMIT_MAX_WAIT_SECONDS)
+    )
 
 
 def _codex_detail(error: HTTPError) -> str:
@@ -344,6 +465,51 @@ def _read_sse(response) -> List[dict]:
     return events
 
 
+def _input_image_mime(data: bytes) -> Optional[str]:
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:2] == b"\xff\xd8":
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def encode_input_image(path: str) -> str:
+    """Read one --input file and return it as a base64 data URL for input_image."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as error:
+        raise ImageError(
+            f"Could not read the --input image {path}: {error}"
+        ) from error
+    mime = _input_image_mime(data)
+    if mime is None:
+        raise ImageError(
+            f"The --input image {path} is not a PNG, JPEG or WebP file."
+        )
+    if mime != "image/webp":
+        try:
+            image_dimensions(data)
+        except ImageError as error:
+            raise ImageError(
+                f"The --input image {path} is not readable: {error}"
+            ) from error
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def codex_content(
+    prompt: str, input_data_urls: Sequence[str]
+) -> List[Dict[str, object]]:
+    """Build the Responses user content: reference images first, then the prompt."""
+    content: List[Dict[str, object]] = [
+        {"type": "input_image", "image_url": url} for url in input_data_urls
+    ]
+    content.append({"type": "input_text", "text": prompt})
+    return content
+
+
 def generate_image_codex(
     access_token: str,
     account_id: Optional[str],
@@ -351,8 +517,56 @@ def generate_image_codex(
     model: str = DEFAULT_CODEX_MODEL,
     size: str = DEFAULT_SIZE,
     quality: Optional[str] = None,
+    input_images: Optional[Sequence[str]] = None,
 ) -> GeneratedImage:
-    """Generate one image through the ChatGPT backend and decode it."""
+    """Generate one image through the ChatGPT backend, retrying 429s.
+
+    input_images are reference image paths sent as input_image content
+    before the prompt text. A 429 waits the server Retry-After (capped at
+    RATE_LIMIT_MAX_WAIT_SECONDS), or a short backoff when the server sends
+    none, and retries up to RATE_LIMIT_MAX_ATTEMPTS tries in total. At
+    most MAX_CONCURRENT_RUNS live generations run at once across processes.
+    """
+    input_data_urls = [encode_input_image(path) for path in (input_images or [])]
+    with concurrency_slots():
+        attempt = 0
+        while True:
+            try:
+                return _generate_image_codex_once(
+                    access_token,
+                    account_id,
+                    prompt,
+                    model=model,
+                    size=size,
+                    quality=quality,
+                    input_data_urls=input_data_urls,
+                )
+            except RateLimitError as error:
+                attempt += 1
+                if attempt >= RATE_LIMIT_MAX_ATTEMPTS:
+                    raise
+                wait = min(
+                    error.retry_after or 2**attempt,
+                    RATE_LIMIT_MAX_WAIT_SECONDS,
+                )
+                print(
+                    f"ChatGPT rate-limited the request. Retrying in {wait:g} s "
+                    f"(attempt {attempt + 1} of {RATE_LIMIT_MAX_ATTEMPTS}).",
+                    file=sys.stderr,
+                )
+                time.sleep(wait)
+
+
+def _generate_image_codex_once(
+    access_token: str,
+    account_id: Optional[str],
+    prompt: str,
+    model: str = DEFAULT_CODEX_MODEL,
+    size: str = DEFAULT_SIZE,
+    quality: Optional[str] = None,
+    input_data_urls: Sequence[str] = (),
+) -> GeneratedImage:
+    """One Codex image attempt. Raises RateLimitError on a 429."""
     if not prompt.strip():
         raise ImageError("Prompt must not be empty.")
     if size not in SIZES:
@@ -369,7 +583,7 @@ def generate_image_codex(
         "input": [
             {
                 "role": "user",
-                "content": [{"type": "input_text", "text": prompt}],
+                "content": codex_content(prompt, input_data_urls),
             }
         ],
         "tools": [tool],
@@ -449,8 +663,8 @@ def _platform_request(
                     "Check OPENAI_API_KEY and try again."
                 ) from error
             if error.code == 429 and attempt < retries:
-                wait = 2**attempt
-                time.sleep(wait)
+                wait = _retry_after_seconds(error) or 2**attempt
+                time.sleep(min(wait, RATE_LIMIT_MAX_WAIT_SECONDS))
                 attempt += 1
                 continue
             detail = _platform_error_detail(error)
@@ -486,7 +700,8 @@ def generate_image_platform(
     body: Dict[str, object] = {"model": model, "prompt": prompt, "size": size}
     if quality:
         body["quality"] = quality
-    payload = _platform_request("POST", GENERATIONS_PATH, api_key, body)
+    with concurrency_slots():
+        payload = _platform_request("POST", GENERATIONS_PATH, api_key, body)
     data = payload.get("data")
     if not isinstance(data, list) or not data:
         raise ImageError("Image generation returned no images.")
@@ -724,6 +939,15 @@ def build_parser() -> argparse.ArgumentParser:
         "The name must end in the --format extension.",
     )
     parser.add_argument(
+        "--input",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Reference image to send with the prompt. Repeatable. Sent as a "
+        "Responses input_image on the Codex path, so the result can keep the "
+        "reference face and identity. PNG, JPEG or WebP.",
+    )
+    parser.add_argument(
         "--format",
         choices=FORMATS,
         default=DEFAULT_FORMAT,
@@ -775,6 +999,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         DEFAULT_PLATFORM_MODEL if use_platform else DEFAULT_CODEX_MODEL
     )
 
+    if args.input and use_platform:
+        print(
+            "error: --input needs the Codex path. "
+            "Pass --codex-auth (or drop --platform-key).",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.dry_run:
         if use_platform:
             preview: Dict[str, object] = {
@@ -787,12 +1019,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"POST {API_BASE}{GENERATIONS_PATH}")
             print(json.dumps(preview, indent=2))
         else:
+            try:
+                preview_urls = [
+                    encode_input_image(path) for path in (args.input or [])
+                ]
+            except ImageError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
             print(f"POST {BASE_URL}{CODEX_RESPONSES_PATH} (streaming SSE)")
             print(
                 json.dumps(
                     {
                         "model": model,
-                        "input": [{"role": "user", "content": args.prompt}],
+                        "input": [
+                            {
+                                "role": "user",
+                                "content": codex_content(
+                                    args.prompt,
+                                    ["<data URL omitted>"] * len(preview_urls),
+                                ),
+                            }
+                        ],
                         "tools": [
                             {
                                 "type": "image_generation",
@@ -836,6 +1083,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model=model,
                 size=args.size,
                 quality=args.quality,
+                input_images=args.input,
             )
     except ImageError as error:
         print(f"error: {error}", file=sys.stderr)
